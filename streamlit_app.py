@@ -1,69 +1,75 @@
+
 import streamlit as st
 import requests
+import json
 from datetime import datetime
-import time
 
 st.set_page_config(page_title="آربیتراژ هوشمند", page_icon="🛒", layout="wide")
 
 st.title("🛒 آربیتراژ هوشمند قیمت")
-st.markdown("**مخصوص ساکنین تهران** | مقایسه خودکار ترب و دیجی‌کالا")
+st.markdown("**مخصوص ساکنین تهران** | مقایسه قیمت دیجی‌کالا و ترب")
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-    "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8"
-}
+# پروکسی‌های Cloudflare که از خارج هم کار می‌کنند
+DIGIKALA_MCP = "https://digikala-mcp.mmdju.workers.dev/mcp"
+TOROB_MCP = "https://torob-mcp.mmdju3.workers.dev/mcp"
 
-CATEGORIES = {
-    "📱 موبایل": ["گوشی سامسونگ", "گوشی شیائومی", "گوشی آیفون"],
-    "💻 لپ‌تاپ": ["لپ‌تاپ ایسوس", "لپ‌تاپ لنوو", "لپ‌تاپ اچ‌پی"],
-    "🎧 صوتی": ["هدفون بلوتوثی", "اسپیکر", "ایرپاد"],
-    "🏠 خانگی": ["جاروبرقی", "اتو", "چای‌ساز"],
-    "👟 مد": ["کفش نایک", "ساعت هوشمند", "کوله پشتی"]
-}
-
-def fetch_with_retry(url, params, max_retries=2):
-    for attempt in range(max_retries):
-        try:
-            r = requests.get(url, headers=HEADERS, params=params, timeout=12)
-            if r.status_code == 200:
-                return r.json()
-        except:
-            time.sleep(1)
-    return None
+def call_mcp(url, tool_name, arguments):
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments}
+    }
+    try:
+        r = requests.post(
+            url,
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            json=payload,
+            timeout=20
+        )
+        if r.status_code == 200:
+            # پاسخ SSE است، متن JSON را استخراج کن
+            text = r.text
+            if "data: " in text:
+                json_str = text.split("data: ", 1)[1].split("\n", 1)[0]
+                data = json.loads(json_str)
+                content = data.get("result", {}).get("content", [{}])[0].get("text", "{}")
+                if content.startswith("{") or content.startswith("["):
+                    return json.loads(content)
+                return {"error": content}
+        return {"error": f"HTTP {r.status_code}"}
+    except Exception as e:
+        return {"error": str(e)}
 
 @st.cache_data(ttl=300)
-def search_digikala(query):
-    data = fetch_with_retry("https://api.digikala.com/v1/search/", {"q": query, "page": 1, "sort": "price_asc"})
-    if not data:
+def search_digikala(query, limit=5):
+    result = call_mcp(DIGIKALA_MCP, "search_digikala", {"query": query, "limit": limit})
+    if "error" in result or "items" not in result:
         return []
     products = []
-    for p in data.get("data", {}).get("products", [])[:5]:
-        price = p.get("default_variant", {}).get("price", {}).get("selling_price", 0)
-        if price > 0:
-            products.append({
-                "title": p.get("title_fa", "بدون عنوان")[:60],
-                "price": price // 10,
-                "url": f"https://www.digikala.com/product/dkp-{p.get('id')}/"
-            })
+    for item in result.get("items", [])[:limit]:
+        products.append({
+            "title": item.get("title", "بدون عنوان")[:70],
+            "price": item.get("price_toman", 0),
+            "url": item.get("url", "#"),
+            "image": item.get("image"),
+            "source": "دیجی‌کالا"
+        })
     return products
 
 @st.cache_data(ttl=300)
-def search_torob(query):
-    data = fetch_with_retry("https://api.torob.com/v4/base-product/search/", {"q": query, "page": 0})
-    if not data:
+def search_torob(query, limit=5):
+    result = call_mcp(TOROB_MCP, "search_products", {"query": query, "limit": limit})
+    if "error" in result or "products" not in result:
         return []
     products = []
-    for item in data.get("results", [])[:6]:
-        price = item.get("price", 0)
-        if isinstance(price, str):
-            price = int(price.replace(",", "").replace("٫", "")) if price else 0
-        if price > 0:
-            products.append({
-                "title": (item.get("name1") or item.get("name", ""))[:60],
-                "price": int(price),
-                "url": item.get("web_client_absolute_url", "#")
-            })
+    for item in result.get("products", [])[:limit]:
+        products.append({
+            "title": item.get("name_fa", item.get("name", "بدون عنوان"))[:70],
+            "price": item.get("price_toman", 0),
+            "url": item.get("url", "#"),
+            "source": "ترب"
+        })
     return products
 
 def calc_profit(buy, sell):
@@ -73,64 +79,74 @@ def calc_profit(buy, sell):
     profit = net - buy
     margin = round((profit / buy) * 100, 1) if buy else 0
     if margin >= 18:
-        return {"profit": profit, "margin": margin, "rec": "✅ ارزش دارد", "good": True}
-    elif margin >= 6:
-        return {"profit": profit, "margin": margin, "rec": "⚠️ سود متوسط", "good": False}
+        rec = "✅ ارزش خرید و فروش دارد"
+    elif margin >= 7:
+        rec = "⚠️ سود متوسط"
     else:
-        return {"profit": profit, "margin": margin, "rec": "❌ پیشنهاد نمی‌شود", "good": False}
+        rec = "❌ پیشنهاد نمی‌شود"
+    return {"profit": profit, "margin": margin, "rec": rec}
 
 # سایدبار
 with st.sidebar:
-    st.header("دسته‌بندی")
-    cat = st.selectbox("انتخاب کن", list(CATEGORIES.keys()))
+    st.header("دسته‌بندی سریع")
+    categories = ["هدفون بلوتوثی", "گوشی سامسونگ", "لپ‌تاپ ایسوس", "ساعت هوشمند", "جاروبرقی"]
+    selected = st.selectbox("انتخاب کن", categories)
     if st.button("🔄 رفرش", type="primary", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
-    st.caption(datetime.now().strftime("%Y-%m-%d %H:%M"))
-    st.warning("اگر داده‌ای نیامد، سرور خارج از ایران است.")
+    st.caption(datetime.now().strftime("%H:%M:%S"))
 
 # جستجو
-st.subheader("جستجوی دستی")
-query = st.text_input("نام کالا", placeholder="مثلاً هدفون بلوتوثی")
+st.subheader("جستجو")
+query = st.text_input("نام کالا", value=selected, placeholder="مثلاً هدفون بلوتوثی")
+
 if query:
-    with st.spinner("در حال جمع‌آوری قیمت..."):
-        torob = search_torob(query)
-        dk = search_digikala(query)
-    if torob and dk:
-        ct = min(torob, key=lambda x: x["price"])
-        cd = min(dk, key=lambda x: x["price"])
-        res = calc_profit(ct["price"], cd["price"])
-        c1, c2, c3 = st.columns(3)
-        c1.metric("ترب", f"{ct['price']:,} تومان")
-        c2.metric("دیجی‌کالا", f"{cd['price']:,} تومان")
-        if res:
-            c3.metric("سود", f"{res['profit']:,}", f"{res['margin']}%")
-            st.success(res["rec"]) if res["good"] else st.warning(res["rec"])
-    else:
-        st.error("دسترسی به دیجی‌کالا/ترب از این سرور ممکن نشد. اپ را روی کامپیوتر خودت در تهران اجرا کن.")
+    with st.spinner("در حال دریافت قیمت از پروکسی..."):
+        dk_products = search_digikala(query)
+        torob_products = search_torob(query)
 
-st.divider()
-st.subheader(f"ارزان‌ترین‌های {cat}")
+    col1, col2 = st.columns(2)
 
-for q in CATEGORIES[cat]:
-    with st.expander(q, expanded=True):
-        t = search_torob(q)
-        d = search_digikala(q)
-        if t and d:
-            ct = min(t, key=lambda x: x["price"])
-            cd = min(d, key=lambda x: x["price"])
-            res = calc_profit(ct["price"], cd["price"])
-            col1, col2 = st.columns(2)
-            col1.write(f"**ترب:** {ct['price']:,} تومان")
-            col2.write(f"**دیجی‌کالا:** {cd['price']:,} تومان")
-            if res:
-                if res["good"]:
-                    st.success(f"{res['rec']} — سود {res['margin']}%")
-                else:
-                    st.info(f"{res['rec']} — {res['margin']}%")
-            st.link_button("ترب", ct["url"])
-            st.link_button("دیجی‌کالا", cd["url"])
+    with col1:
+        st.subheader("🛍️ دیجی‌کالا")
+        if dk_products:
+            cheapest_dk = min(dk_products, key=lambda x: x["price"])
+            st.metric("ارزان‌ترین", f"{cheapest_dk['price']:,} تومان")
+            for p in dk_products:
+                with st.container(border=True):
+                    st.write(f"**{p['title']}**")
+                    st.write(f"{p['price']:,} تومان")
+                    if p.get("image"):
+                        st.image(p["image"], width=120)
+                    st.link_button("مشاهده", p["url"])
         else:
-            st.warning("داده در دسترس نیست (محدودیت سرور خارج از ایران)")
+            st.warning("داده دیجی‌کالا نیامد")
 
-st.caption("کارمزد تقریبی ۱۵٪ + هزینه بسته‌بندی در محاسبه سود لحاظ شده است. همیشه قیمت را دستی چک کنید.")
+    with col2:
+        st.subheader("🍎 ترب")
+        if torob_products:
+            cheapest_t = min(torob_products, key=lambda x: x["price"])
+            st.metric("ارزان‌ترین", f"{cheapest_t['price']:,} تومان")
+            for p in torob_products:
+                with st.container(border=True):
+                    st.write(f"**{p['title']}**")
+                    st.write(f"{p['price']:,} تومان")
+                    st.link_button("مشاهده", p["url"])
+        else:
+            st.warning("داده ترب نیامد (ممکن است چالش ربات باشد)")
+
+    # پیشنهاد
+    if dk_products and torob_products:
+        st.divider()
+        st.subheader("💡 پیشنهاد آربیتراژ")
+        ct = min(torob_products, key=lambda x: x["price"])
+        cd = min(dk_products, key=lambda x: x["price"])
+        res = calc_profit(ct["price"], cd["price"])
+        if res:
+            c1, c2, c3 = st.columns(3)
+            c1.metric("خرید از ترب", f"{ct['price']:,}")
+            c2.metric("فروش در دیجی‌کالا", f"{cd['price']:,}")
+            c3.metric("سود تقریبی", f"{res['profit']:,}", f"{res['margin']}%")
+            st.info(res["rec"])
+
+st.caption("⚠️ قیمت‌ها از پروکسی عمومی گرفته می‌شود و ممکن است کمی تأخیر داشته باشد. همیشه دستی چک کنید.")
