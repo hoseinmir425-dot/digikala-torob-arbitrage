@@ -1,167 +1,150 @@
-import streamlit as st
-import requests
-from datetime import datetime
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+پروکسی سبک برای اجرا **داخل ایران** (کامپیوتر شخصی، سرور ایرانی، ...)
+اپ استریم‌لیت (حتی روی Streamlit Cloud) از طریق این پروکسی به دیجی‌کالا/ترب وصل می‌شود.
 
-st.set_page_config(
-    page_title="آربیتراژ هوشمند",
-    page_icon="🛒",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+ویژگی‌های امنیتی:
+  - احراز با توکن (هدر X-App-Token) — حتماً از env عوضش کنید
+  - فقط GET و فقط هاست‌های سفیدلیست‌شده (پیش‌فرض: api.digikala.com و api.torob.com)
+  - ریدایرکت‌ها دنبال نمی‌شوند تا پروکسی باز به آدرس‌های دیگر تبدیل نشود
 
-# استایل ساده
-st.markdown("""
-<style>
-    .main-header {text-align: center; color: #1f77b4;}
-    .card {background-color: #f8f9fa; padding: 15px; border-radius: 10px; margin-bottom: 10px;}
-</style>
-""", unsafe_allow_html=True)
+اجرا:
+    BACKEND_TOKEN=my-secret HOST=0.0.0.0 PORT=8765 python proxy_ir.py
 
-st.markdown("<h1 class='main-header'>🛒 آربیتراژ هوشمند قیمت</h1>", unsafe_allow_html=True)
-st.markdown("<p style='text-align:center;'>مخصوص ساکنین تهران | پیدا کردن ارزان‌ترین قیمت و پیشنهاد خرید/فروش</p>", unsafe_allow_html=True)
+بدون وابستگی خارجی — فقط کتابخانه استاندارد پایتون.
+"""
+import json
+import os
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Accept": "application/json",
-    "Accept-Language": "fa-IR,fa;q=0.9"
+ALLOWED_HOSTS = [
+    h.strip().lower()
+    for h in os.getenv("ALLOWED_HOSTS", "api.digikala.com,api.torob.com").split(",")
+    if h.strip()
+]
+TOKEN = os.getenv("BACKEND_TOKEN") or secrets.token_urlsafe(16)
+PORT = int(os.getenv("PORT", "8765"))
+HOST = os.getenv("HOST", "127.0.0.1")
+UPSTREAM_TIMEOUT = int(os.getenv("UPSTREAM_TIMEOUT", "15"))
+# فقط برای تست/اتصال به سرویس محلی؛ در عملیات واقعی https اجباری است
+ALLOW_INSECURE_HTTP = os.getenv("ALLOW_INSECURE_HTTP") == "1"
+# مپ اختیاری هاست به مقصد دیگر (مثل «api.torob.com=127.0.0.1:8766»)
+# سفیدلیست همچنان روی هاستِ درخواست‌شده اعمال می‌شود؛ فقط برای تست/انتقال سرور
+UPSTREAM_MAP = {}
+for _pair in os.getenv("UPSTREAM_MAP", "").split(","):
+    if "=" in _pair:
+        _k, _v = _pair.split("=", 1)
+        UPSTREAM_MAP[_k.strip().lower()] = _v.strip()
+
+UPSTREAM_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "fa-IR,fa;q=0.9",
 }
 
-CATEGORIES = {
-    "📱 موبایل و تبلت": ["گوشی سامسونگ", "گوشی شیائومی", "گوشی آیفون", "تبلت"],
-    "💻 لپ‌تاپ": ["لپ‌تاپ ایسوس", "لپ‌تاپ لنوو", "لپ‌تاپ اچ‌پی", "لپ‌تاپ اپل"],
-    "🎧 صوتی و تصویری": ["هدفون بلوتوثی", "اسپیکر", "ایرپاد", "هدفون گیمینگ"],
-    "🏠 لوازم خانگی": ["جاروبرقی", "اتو بخار", "چای‌ساز", "پنکه"],
-    "👟 مد و پوشاک": ["کفش نایک", "کفش آدیداس", "ساعت هوشمند", "کوله پشتی"],
-    "🎮 گیمینگ": ["دسته بازی", "کیبورد مکانیکی", "ماوس گیمینگ", "هدست"]
-}
 
-@st.cache_data(ttl=600)
-def search_digikala(query):
-    try:
-        r = requests.get(
-            "https://api.digikala.com/v1/search/",
-            headers=HEADERS,
-            params={"q": query, "page": 1, "sort": "price_asc"},
-            timeout=10
-        )
-        if r.status_code != 200:
-            return []
-        items = []
-        for p in r.json().get("data", {}).get("products", [])[:4]:
-            price = p.get("default_variant", {}).get("price", {}).get("selling_price", 0)
-            if price > 0:
-                items.append({
-                    "title": p.get("title_fa", "")[:65],
-                    "price": price // 10,
-                    "url": f"https://www.digikala.com/product/dkp-{p.get('id')}/"
-                })
-        return items
-    except:
-        return []
-
-@st.cache_data(ttl=600)
-def search_torob(query):
-    try:
-        r = requests.get(
-            "https://api.torob.com/v4/base-product/search/",
-            headers=HEADERS,
-            params={"q": query, "page": 0},
-            timeout=10
-        )
-        if r.status_code != 200:
-            return []
-        items = []
-        for item in r.json().get("results", [])[:5]:
-            price = item.get("price", 0)
-            if isinstance(price, str):
-                price = int(price.replace(",", "").replace("٫", "")) if price else 0
-            if price > 0:
-                items.append({
-                    "title": (item.get("name1") or item.get("name", ""))[:65],
-                    "price": int(price),
-                    "url": item.get("web_client_absolute_url", "#")
-                })
-        return items
-    except:
-        return []
-
-def calc_profit(buy, sell):
-    if buy <= 0 or sell <= 0:
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """ریدایرکت را دنبال نمی‌کند (جلوگیری از تبدیل شدن به پروکسی باز)"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-    net = int(sell * 0.85 - 40000)
-    profit = net - buy
-    margin = round((profit / buy) * 100, 1) if buy else 0
-    if margin >= 20:
-        rec, color = "✅ ارزش خرید و فروش دارد", "green"
-    elif margin >= 8:
-        rec, color = "⚠️ سود متوسط", "orange"
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def fetch_upstream(url):
+    """دریافت آدرس؛ خروجی: (status, raw_bytes, content_type)"""
+    req = urllib.request.Request(url, headers=UPSTREAM_HEADERS)
+    try:
+        with OPENER.open(req, timeout=UPSTREAM_TIMEOUT) as resp:
+            return resp.status, resp.read(), resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        ctype = e.headers.get("Content-Type", "") if e.headers else ""
+        return e.code, e.read(), ctype
+    except Exception as e:
+        return 0, f"{type(e).__name__}: {e}".encode("utf-8"), ""
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        # ۱) توکن
+        if self.headers.get("X-App-Token") != TOKEN:
+            self._send(403, {"ok": False, "error": "invalid or missing token"})
+            return
+        # ۲) فقط مسیر /fetch
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/fetch":
+            self._send(404, {"ok": False, "error": "use /fetch?url=<encoded-url>"})
+            return
+        # ۳) سفیدلیست هاست
+        qs = urllib.parse.parse_qs(parsed.query)
+        target = (qs.get("url") or [""])[0]
+        tp = urllib.parse.urlparse(target) if target else None
+        allowed_scheme = (tp.scheme in ("http", "https")) if ALLOW_INSECURE_HTTP \
+            else (tp.scheme == "https")
+        if (tp is None or not allowed_scheme
+                or (tp.hostname or "").lower() not in ALLOWED_HOSTS):
+            self._send(403, {"ok": False,
+                             "error": f"host not allowed: {tp.hostname if tp else '?'}"})
+            return
+        # ۴) دریافت از مقصد (با احتساب مپ تست اگر تنظیم شده باشد)
+        mapped = UPSTREAM_MAP.get((tp.hostname or "").lower())
+        if mapped:
+            final = mapped if "://" in mapped else f"http://{mapped}"
+            final = final.rstrip("/") + tp.path + ("?" + tp.query if tp.query else "")
+        else:
+            final = target
+        status, raw, ctype = fetch_upstream(final)
+        if status == 0:
+            self._send(502, {"ok": False, "error": "upstream failed: "
+                             + raw.decode("utf-8", "replace")[:300]})
+            return
+        if "json" in (ctype or "").lower():
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                self._send(200, {"ok": True, "upstream_status": status,
+                                 "json": True, "data": data})
+                return
+            except ValueError:
+                pass  # ادعا می‌کرد JSON است ولی نبود → به‌صورت متن برگردان
+        self._send(200, {"ok": True, "upstream_status": status, "json": False,
+                         "text": raw.decode("utf-8", "replace")[:500]})
+
+    def do_POST(self):
+        self._send(405, {"ok": False, "error": "GET only"})
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    print(f"✔ proxy listening on http://{HOST}:{PORT}")
+    print(f"✔ allowed hosts: {', '.join(ALLOWED_HOSTS)}")
+    if os.getenv("BACKEND_TOKEN"):
+        print("✔ token loaded from BACKEND_TOKEN env")
     else:
-        rec, color = "❌ پیشنهاد نمی‌شود", "red"
-    return {"profit": profit, "margin": margin, "rec": rec, "color": color}
-
-# سایدبار
-with st.sidebar:
-    st.header("⚙️ تنظیمات")
-    selected = st.selectbox("دسته‌بندی", list(CATEGORIES.keys()))
-    st.markdown("---")
-    if st.button("🔄 رفرش داده‌ها", type="primary", use_container_width=True):
-        st.cache_data.clear()
-        st.rerun()
-    st.caption(f"آخرین تلاش: {datetime.now().strftime('%H:%M:%S')}")
-    st.info("اگر داده‌ای نیامد، سرور خارج از ایران است و APIها محدود شده‌اند.")
-
-# جستجوی دستی
-st.subheader("🔍 جستجوی دستی")
-q = st.text_input("نام کالا", placeholder="مثلاً هدفون سونی WH-1000XM5")
-if q:
-    with st.spinner("در حال دریافت قیمت..."):
-        t = search_torob(q)
-        d = search_digikala(q)
-    if t and d:
-        ct = min(t, key=lambda x: x["price"])
-        cd = min(d, key=lambda x: x["price"])
-        res = calc_profit(ct["price"], cd["price"])
-        col1, col2, col3 = st.columns(3)
-        col1.metric("ارزان‌ترین ترب", f"{ct['price']:,} تومان")
-        col2.metric("ارزان‌ترین دیجی‌کالا", f"{cd['price']:,} تومان")
-        if res:
-            col3.metric("سود تقریبی", f"{res['profit']:,} تومان", f"{res['margin']}%")
-            st.success(res["rec"]) if res["margin"] >= 8 else st.warning(res["rec"])
-    else:
-        st.error("در حال حاضر از این سرور به دیجی‌کالا و ترب دسترسی نداریم. برای نتیجه واقعی اپ را روی کامپیوتر خودت در تهران اجرا کن.")
-
-st.divider()
-
-# نمایش دسته‌بندی
-st.subheader(f"ارزان‌ترین‌های {selected}")
-
-queries = CATEGORIES[selected]
-cols = st.columns(2)
-
-for idx, query in enumerate(queries):
-    with cols[idx % 2]:
-        with st.container(border=True):
-            st.markdown(f"### {query}")
-            t_items = search_torob(query)
-            d_items = search_digikala(query)
-            
-            if t_items and d_items:
-                ct = min(t_items, key=lambda x: x["price"])
-                cd = min(d_items, key=lambda x: x["price"])
-                res = calc_profit(ct["price"], cd["price"])
-                
-                st.write(f"**ترب:** {ct['price']:,} تومان")
-                st.write(f"**دیجی‌کالا:** {cd['price']:,} تومان")
-                if res:
-                    if res["margin"] >= 8:
-                        st.success(f"{res['rec']} ({res['margin']}%)")
-                    else:
-                        st.warning(f"{res['rec']} ({res['margin']}%)")
-                c1, c2 = st.columns(2)
-                c1.link_button("مشاهده در ترب", ct["url"])
-                c2.link_button("مشاهده در دیجی‌کالا", cd["url"])
-            else:
-                st.warning("⚠️ داده در دسترس نیست\n\nسرور خارج از ایران است. برای کارکرد واقعی، اپ را لوکال اجرا کنید.")
-
-st.markdown("---")
-st.caption("⚠️ این ابزار فقط جهت تحقیق است. کارمزد تقریبی ۱۵٪ + هزینه بسته‌بندی لحاظ شده. قبل از هر تصمیم، قیمت‌ها را دستی بررسی کنید.")
+        print("⚠ BACKEND_TOKEN تنظیم نشده — توکن موقت این اجرا:", TOKEN)
+        print("  برای اجرای پایدار حتماً:  export BACKEND_TOKEN=<یک مقدار ثابت مخفی>")
+    try:
+        ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    except KeyboardInterrupt:
+        print("bye")
